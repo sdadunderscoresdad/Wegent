@@ -9,13 +9,17 @@ $targetApp = Join-Path $env:RUNNER_TEMP 'wework-target/unpacked/application'
 $desktopState = Join-Path $env:USERPROFILE '.wegent/workbench/wework/default'
 $userData = Join-Path $desktopState 'user-data'
 $releaseRoot = Join-Path $userData 'releases'
+$legacyUserData = Join-Path $env:APPDATA 'io.wecode.wework'
 $shell = New-Object -ComObject WScript.Shell
 $desktop = $shell.SpecialFolders.Item('Desktop')
 $shortcut = Join-Path $desktop 'WeWork.lnk'
 $startupLogs = @(
   (Join-Path $userData 'logs/wework-main.log'),
-  (Join-Path $desktopState 'electron-logs/wework-main.log')
+  (Join-Path $desktopState 'electron-logs/wework-main.log'),
+  (Join-Path $legacyUserData 'logs/wework-main.log')
 )
+$env:ELECTRON_ENABLE_LOGGING = '1'
+$env:ELECTRON_LOG_FILE = Join-Path $evidence 'electron.log'
 
 function Wait-For($description, [int]$seconds, [scriptblock]$condition) {
   $deadline = [DateTimeOffset]::UtcNow.AddSeconds($seconds)
@@ -61,8 +65,21 @@ function Get-ReadySteps([DateTimeOffset]$since) {
 }
 
 function Start-AndVerify($stage, $entry, $executable, $version, [DateTimeOffset]$since, [bool]$launch) {
-  if ($launch) { Start-Process -FilePath $entry }
+  Write-Host "Checking $stage using $entry (expected process $executable)"
+  $launched = $null
+  if ($launch) {
+    if ([IO.Path]::GetExtension($entry) -ieq '.exe') {
+      $launched = Start-Process -FilePath $entry -WorkingDirectory (Split-Path -Parent $entry) -PassThru `
+        -RedirectStandardOutput (Join-Path $evidence "$stage-stdout.log") `
+        -RedirectStandardError (Join-Path $evidence "$stage-stderr.log")
+    } else {
+      Start-Process -FilePath $entry
+    }
+  }
   $process = Wait-For "$stage runtime and renderer readiness at $executable" 240 {
+    if ($stage -eq 'baseline' -and $launched -and $launched.HasExited -and $launched.ExitCode -ne 0) {
+      throw "Baseline executable PID $($launched.Id) exited with $($launched.ExitCode)"
+    }
     $steps = @(Get-ReadySteps $since)
     if ($steps -notcontains 'desktop-runtime-start' -or $steps -notcontains 'renderer-startup-ready') {
       return
@@ -103,14 +120,15 @@ function Assert-SelectedRelease($token, $id, $executable) {
 New-Item -ItemType Directory -Force $evidence | Out-Null
 try {
   if (Test-Path -LiteralPath $userData) { throw "Expected a clean test user, found $userData" }
-  New-Item -ItemType Directory -Force $userData | Out-Null
-  @{ closeToTrayEnabled = $false } | ConvertTo-Json |
-    Set-Content -LiteralPath (Join-Path $userData 'app-preferences.json') -Encoding utf8NoBOM
-
   Install-Application $sourceInstaller
   $executable = Read-ShortcutTarget
+  Write-Host "Source shortcut resolves to $executable"
   Assert-Version $executable $sourceVersion
-  $old = Start-AndVerify 'baseline' $shortcut $executable $sourceVersion ([DateTimeOffset]::UtcNow) $true
+  if (Test-Path -LiteralPath $legacyUserData) { throw "Expected a clean test user, found $legacyUserData" }
+  New-Item -ItemType Directory -Force $legacyUserData | Out-Null
+  @{ closeToTrayEnabled = $false } | ConvertTo-Json |
+    Set-Content -LiteralPath (Join-Path $legacyUserData 'app-preferences.json') -Encoding utf8NoBOM
+  $old = Start-AndVerify 'baseline' $executable $executable $sourceVersion ([DateTimeOffset]::UtcNow) $true
   Close-Application $old
 
   $firstStart = [DateTimeOffset]::UtcNow
@@ -140,11 +158,18 @@ try {
   if ($reopened.Id -eq $first.Id) { throw 'Shortcut did not create a new process' }
   Assert-SelectedRelease $token $id $executable
   Close-Application $reopened
+} catch {
+  $_.Exception.Message | Set-Content -LiteralPath (Join-Path $evidence 'failure.txt')
+  Get-Process -Name 'WeWork', 'wework-launcher', 'wegent-executor' -ErrorAction SilentlyContinue |
+    Select-Object ProcessName, Id, SessionId, Path, MainWindowTitle |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence 'processes.json')
+  throw
 } finally {
+  $index = 0
   foreach ($log in $startupLogs) {
+    $index++
     if (Test-Path -LiteralPath $log) {
-      $parent = Split-Path -Leaf (Split-Path -Parent $log)
-      Copy-Item -LiteralPath $log -Destination (Join-Path $evidence "$parent-main.log")
+      Copy-Item -LiteralPath $log -Destination (Join-Path $evidence "startup-$index-main.log")
     }
   }
 }
