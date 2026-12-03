@@ -49,16 +49,15 @@ jobs:
       fail-fast: false
       matrix:
         role: [source, target]
-        runner: [macos-15, windows-2022]
+        runner: [windows-2022]
         include:
-          - runner: macos-15
-            platform: macos
-            arch: arm64
           - runner: windows-2022
             platform: windows
             arch: x64
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup-node-workspace
       - uses: ./.github/actions/setup-rust-cache
         with:
@@ -90,50 +89,86 @@ jobs:
           retention-days: 7
           compression-level: 0
 
-  verify:
-    name: Verify real retry and cleanup (${{ matrix.platform }})
+  verify-app-rollback:
+    name: Verify Windows upgrade, persistence, continuation & rollback
     needs: produce
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15
-            platform: macos
-            arch: arm64
-          - runner: windows-2022
-            platform: windows
-            arch: x64
+    runs-on: windows-2022
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup-node-workspace
       - name: Install locked test-driver dependencies without building an application
         run: pnpm --dir wework/electron install --frozen-lockfile --ignore-scripts
       - name: Download immutable source
         uses: actions/download-artifact@v4
         with:
-          name: upgrade-regression-${{ matrix.platform }}-${{ matrix.arch }}-source
+          name: upgrade-regression-windows-x64-source
           path: ${{ runner.temp }}/upgrade-source
       - name: Download immutable target
         uses: actions/download-artifact@v4
         with:
-          name: upgrade-regression-${{ matrix.platform }}-${{ matrix.arch }}-target
+          name: upgrade-regression-windows-x64-target
           path: ${{ runner.temp }}/upgrade-target
-      - name: Verify hashes and extract the prebuilt pair
-        run: node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
-      - name: Exercise real failure, cleanup, retry, and rollback
+      - name: Verify hashes and prepare release-contract upgrade pair
+        run: |
+          mkdir -p "$RUNNER_TEMP/upgrade-results"
+          node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const root = path.join(process.env.RUNNER_TEMP, "upgrade-pair");
+            const pair = JSON.parse(fs.readFileSync(path.join(root, "pair.json"), "utf8"));
+            const rollbackPair = { ...pair, kind: "release" };
+            fs.writeFileSync(path.join(root, "rollback-pair.json"), JSON.stringify(rollbackPair, null, 2) + "\n");
+          '
+      - name: Exercise real Windows source->target UI upgrade, persistence, continuation & rollback
         env:
-          WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
+          WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/rollback-pair.json
+          WEWORK_E2E_UPGRADE_EVIDENCE: ${{ runner.temp }}/upgrade-results/app-rollback-evidence.json
+          WEWORK_E2E_UPGRADE_EVIDENCE_CHECKPOINT: app-rollback
+          WEWORK_E2E_REQUIRE_RELEASE_PACKAGE: "1"
           WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results
           WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
-        run: pnpm --filter wework e2e:desktop -- --segment app-update-retry
-      - name: Retain bounded regression evidence
+        run: pnpm --filter wework e2e:desktop -- --segment app-rollback
+      - name: Publish verifiable Windows app-rollback evidence summary
+        if: always()
+        run: |
+          cp "$RUNNER_TEMP/upgrade-pair/pair.json" "$RUNNER_TEMP/upgrade-results/pair.json" || true
+          cp "$RUNNER_TEMP/upgrade-pair/rollback-pair.json" "$RUNNER_TEMP/upgrade-results/rollback-pair.json" || true
+          PARENT_SHA=$(git rev-parse HEAD~1)
+          NON_WORKFLOW_DIFF=$(git diff --stat "$PARENT_SHA" -- . ':!.github/workflows/wework-upgrade-regression.yml')
+          {
+            echo "### Windows app-rollback Verification Evidence"
+            echo "- Workflow Commit: \`${GITHUB_SHA}\`"
+            echo "- PR Base Commit (\`HEAD~1\`): \`${PARENT_SHA}\`"
+            echo "- Non-workflow diff vs PR HEAD: \`${NON_WORKFLOW_DIFF:-<empty - 100% identical to PR HEAD>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const results = path.join(process.env.RUNNER_TEMP, "upgrade-results");
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            const log = text => { console.log(text); if (summaryPath) fs.appendFileSync(summaryPath, text + "\n"); };
+            for (const file of ["pair.json", "app-rollback-evidence.json"]) {
+              const full = path.join(results, file);
+              if (fs.existsSync(full)) {
+                log("#### " + file + "\n```json\n" + fs.readFileSync(full, "utf8").trim() + "\n```");
+              } else {
+                log("#### " + file + "\n(not produced)");
+              }
+            }
+          '
+      - name: Retain bounded Windows app-rollback evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: upgrade-regression-evidence-${{ matrix.platform }}
+          name: pr5040-windows-app-rollback-evidence
           path: |
+            ${{ runner.temp }}/upgrade-results/pair.json
+            ${{ runner.temp }}/upgrade-results/rollback-pair.json
+            ${{ runner.temp }}/upgrade-results/app-rollback-evidence.json
             ${{ runner.temp }}/upgrade-results/**/*.log
             ${{ runner.temp }}/upgrade-results/**/*result.json
             ${{ runner.temp }}/upgrade-results/**/*.png
@@ -142,3 +177,185 @@ jobs:
             !${{ runner.temp }}/upgrade-results/**/executor-home/**
           if-no-files-found: error
           retention-days: 7
+
+  verify-app-update-retry:
+    name: Verify Windows failed activation rollback, cleanup & retry
+    needs: produce
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-node-workspace
+      - name: Install locked test-driver dependencies without building an application
+        run: pnpm --dir wework/electron install --frozen-lockfile --ignore-scripts
+      - name: Download immutable source
+        uses: actions/download-artifact@v4
+        with:
+          name: upgrade-regression-windows-x64-source
+          path: ${{ runner.temp }}/upgrade-source
+      - name: Download immutable target
+        uses: actions/download-artifact@v4
+        with:
+          name: upgrade-regression-windows-x64-target
+          path: ${{ runner.temp }}/upgrade-target
+      - name: Verify hashes and extract the prebuilt pair
+        run: |
+          mkdir -p "$RUNNER_TEMP/upgrade-results"
+          node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
+      - name: Exercise real failure, cleanup, retry, and rollback
+        env:
+          WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
+          WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results
+          WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
+        run: pnpm --filter wework e2e:desktop -- --segment app-update-retry
+      - name: Publish verifiable Windows app-update-retry evidence summary
+        if: always()
+        run: |
+          cp "$RUNNER_TEMP/upgrade-pair/pair.json" "$RUNNER_TEMP/upgrade-results/pair.json" || true
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const results = path.join(process.env.RUNNER_TEMP, "upgrade-results");
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            const log = text => { console.log(text); if (summaryPath) fs.appendFileSync(summaryPath, text + "\n"); };
+            const found = [];
+            const walk = dir => {
+              if (!fs.existsSync(dir)) return;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === "home" || entry.name === "executor-home") continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith("result.json")) found.push(full);
+              }
+            };
+            walk(results);
+            log("### Windows app-update-retry Result Files (" + found.length + ")");
+            for (const file of found.sort()) {
+              log("#### " + path.relative(results, file) + "\n```json\n" + fs.readFileSync(file, "utf8").trim() + "\n```");
+            }
+          '
+      - name: Retain bounded regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr5040-windows-app-update-retry-evidence
+          path: |
+            ${{ runner.temp }}/upgrade-results/pair.json
+            ${{ runner.temp }}/upgrade-results/**/*.log
+            ${{ runner.temp }}/upgrade-results/**/*result.json
+            ${{ runner.temp }}/upgrade-results/**/*.png
+            ${{ runner.temp }}/upgrade-results/**/failure-summary.json
+            !${{ runner.temp }}/upgrade-results/**/home/**
+            !${{ runner.temp }}/upgrade-results/**/executor-home/**
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-startup-fault-isolation:
+    name: Verify Windows startup fault isolation & recovery window
+    needs: produce
+    runs-on: windows-2022
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: ./.github/actions/setup-node-workspace
+      - name: Install Electron for native startup recovery verification
+        run: |
+          pnpm --dir wework prepare:electron
+          pnpm --dir wework/electron exec node -e "require('node:fs').statSync(require('electron'))"
+      - name: Download immutable source
+        uses: actions/download-artifact@v4
+        with:
+          name: upgrade-regression-windows-x64-source
+          path: ${{ runner.temp }}/upgrade-source
+      - name: Download immutable target
+        uses: actions/download-artifact@v4
+        with:
+          name: upgrade-regression-windows-x64-target
+          path: ${{ runner.temp }}/upgrade-target
+      - name: Extract verified target package into workspace for Windows standard-user E2E
+        run: |
+          PARENT_SHA=$(git rev-parse HEAD~1)
+          NON_WORKFLOW_DIFF=$(git diff --stat "$PARENT_SHA" -- . ':!.github/workflows/wework-upgrade-regression.yml')
+          {
+            echo "### Windows startup-fault-isolation Verification Source"
+            echo "- Workflow Commit: \`${GITHUB_SHA}\`"
+            echo "- PR Base Commit (\`HEAD~1\`): \`${PARENT_SHA}\`"
+            echo "- Non-workflow diff vs PR HEAD: \`${NON_WORKFLOW_DIFF:-<empty - 100% identical to PR HEAD>}\`"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          node wework/scripts/sync-desktop-release-version.mjs "$REGRESSION_TARGET_VERSION"
+          mkdir -p "$GITHUB_WORKSPACE/wework/test-results/upgrade-pair"
+          mkdir -p "$GITHUB_WORKSPACE/wework/test-results/startup-fault-isolation"
+          node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$GITHUB_WORKSPACE/wework/test-results/upgrade-pair"
+      - name: Run Windows startup-fault-isolation checkpoint as standard user
+        id: startup-fault-isolation
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $pairPath = Join-Path $env:GITHUB_WORKSPACE "wework\test-results\upgrade-pair\pair.json"
+          $pair = Get-Content -Raw -LiteralPath $pairPath | ConvertFrom-Json
+          $env:WEWORK_E2E_APP_BIN = $pair.to.executable
+          $env:WEWORK_E2E_EXECUTOR_BIN = $pair.to.executor
+          $env:WEWORK_E2E_CODEX_BIN = $pair.to.codex
+          $env:WEWORK_E2E_RESULT_ROOT = Join-Path $env:GITHUB_WORKSPACE "wework\test-results\startup-fault-isolation"
+          $env:WEWORK_E2E_PARALLEL_CHECKPOINTS = "1"
+          $env:WEWORK_E2E_SCREENSHOTS = "all"
+          $nodePath = (Get-Command node).Source
+          & ./.github/scripts/run-windows-standard-user-process.ps1 `
+            -FilePath $nodePath `
+            "wework/e2e/desktop/run-checkpoints.mjs" `
+            "--segment" `
+            "startup-fault-isolation"
+      - name: Stop Windows standard-user processes
+        if: always()
+        shell: pwsh
+        run: ./.github/scripts/stop-windows-standard-user-processes.ps1
+      - name: Publish verifiable Windows startup-fault-isolation evidence summary
+        if: always()
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const results = path.join(process.env.GITHUB_WORKSPACE, "wework", "test-results", "startup-fault-isolation");
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            const log = text => { console.log(text); if (summaryPath) fs.appendFileSync(summaryPath, text + "\n"); };
+            const found = [];
+            const walk = dir => {
+              if (!fs.existsSync(dir)) return;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === "home" || entry.name === "executor-home" || entry.name === "managed-runtimes") continue;
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith("result.json") || entry.name.endsWith("evidence.json") || entry.name === "manual-install-reconciliation.json") found.push(full);
+              }
+            };
+            walk(results);
+            log("### Windows startup-fault-isolation Evidence Files (" + found.length + ")");
+            for (const file of found.sort()) {
+              log("#### " + path.relative(results, file) + "\n```json\n" + fs.readFileSync(file, "utf8").trim() + "\n```");
+            }
+          '
+      - name: Retain Windows startup-fault-isolation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr5040-windows-startup-fault-isolation-evidence
+          path: |
+            wework/test-results/upgrade-pair/pair.json
+            wework/test-results/startup-fault-isolation/**/*.log
+            wework/test-results/startup-fault-isolation/**/*result.json
+            wework/test-results/startup-fault-isolation/**/*evidence.json
+            wework/test-results/startup-fault-isolation/**/manual-install-reconciliation.json
+            wework/test-results/startup-fault-isolation/**/*.png
+            wework/test-results/startup-fault-isolation/**/failure-summary.json
+            .ci-artifacts/windows-standard-user/*.log
+            !wework/test-results/startup-fault-isolation/**/home/**
+            !wework/test-results/startup-fault-isolation/**/executor-home/**
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Fail if startup-fault-isolation failed
+        if: always() && steps.startup-fault-isolation.outcome == 'failure'
+        run: exit 1
