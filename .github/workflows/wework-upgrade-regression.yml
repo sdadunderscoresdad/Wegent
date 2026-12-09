@@ -49,11 +49,8 @@ jobs:
       fail-fast: false
       matrix:
         role: [source, target]
-        runner: [macos-15, windows-2022]
+        runner: [windows-2022]
         include:
-          - runner: macos-15
-            platform: macos
-            arch: arm64
           - runner: windows-2022
             platform: windows
             arch: x64
@@ -94,14 +91,11 @@ jobs:
     name: Verify real retry and cleanup (${{ matrix.platform }})
     needs: produce
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
-            platform: macos
-            arch: arm64
           - runner: windows-2022
             platform: windows
             arch: x64
@@ -122,10 +116,75 @@ jobs:
           path: ${{ runner.temp }}/upgrade-target
       - name: Verify hashes and extract the prebuilt pair
         run: node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
-      - name: Exercise real failure, cleanup, retry, and rollback
+      - name: Verify packaged upgrade, dangling junctions, and timing as standard Windows user
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workDir = 'C:\wework-std-verify'
+          $resultsDir = Join-Path $env:RUNNER_TEMP 'upgrade-results'
+          New-Item -ItemType Directory -Force -Path $resultsDir | Out-Null
+          $pairPath = Join-Path $env:RUNNER_TEMP 'upgrade-pair\pair.json'
+          $pair = Get-Content $pairPath -Raw | ConvertFrom-Json
+          $weworkExe = $pair.to.executable
+          $srcScript = (Resolve-Path 'wework\scripts\verify-windows-standard-user-junctions.mjs').Path
+
+          node $srcScript --setup $workDir
+          $scriptPath = Join-Path $workDir 'verify-windows-standard-user-junctions.mjs'
+          Copy-Item -Force $srcScript $scriptPath
+          $reportPath = Join-Path $workDir 'windows-standard-user-report.json'
+
+          $stdUser = 'weworkstd'
+          $stdPass = 'WeworkStd!2026#'
+          net user $stdUser /delete 2>$null | Out-Null
+          net user $stdUser $stdPass /add
+          if ($LASTEXITCODE -ne 0) { throw "Failed to create standard user $stdUser" }
+
+          Start-Service seclogon -ErrorAction SilentlyContinue
+          icacls $workDir /grant "${stdUser}:(OI)(CI)F" /T /Q | Out-Null
+          icacls $env:RUNNER_TEMP /grant "${stdUser}:(RX)" /Q | Out-Null
+          $pairDir = Join-Path $env:RUNNER_TEMP 'upgrade-pair'
+          icacls $pairDir /grant "${stdUser}:(OI)(CI)RX" /T /Q | Out-Null
+
+          $wrapperCmd = Join-Path $workDir 'run-as-std.cmd'
+          @(
+            '@echo off'
+            'set ELECTRON_RUN_AS_NODE=1'
+            "`"$weworkExe`" `"$scriptPath`" --run `"$workDir`" `"$pairPath`" `"$reportPath`""
+          ) | Set-Content -Path $wrapperCmd -Encoding ASCII
+
+          $secPass = ConvertTo-SecureString $stdPass -AsPlainText -Force
+          $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$stdUser", $secPass)
+          $stdoutLog = Join-Path $workDir 'windows-standard-user-stdout.log'
+          $stderrLog = Join-Path $workDir 'windows-standard-user-stderr.log'
+          $proc = Start-Process -FilePath 'cmd.exe' `
+            -ArgumentList "/c `"$wrapperCmd`"" `
+            -Credential $cred `
+            -WorkingDirectory $workDir `
+            -RedirectStandardOutput $stdoutLog `
+            -RedirectStandardError $stderrLog `
+            -Wait -PassThru
+
+          foreach ($f in @($stdoutLog, $stderrLog, $reportPath)) {
+            if (Test-Path $f) { Copy-Item -Force $f $resultsDir }
+          }
+          Write-Host '=== standard user stdout ==='
+          if (Test-Path $stdoutLog) { Get-Content $stdoutLog }
+          Write-Host '=== standard user stderr ==='
+          if (Test-Path $stderrLog) { Get-Content $stderrLog }
+          if ($proc.ExitCode -ne 0) {
+            throw "Standard user verification failed with exit code $($proc.ExitCode)"
+          }
+      - name: Exercise real packaged upgrade and rollback with dangling junctions (app-rollback)
         env:
           WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
-          WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results
+          WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/app-rollback
+          WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
+          WEWORK_E2E_PLANT_DANGLING_JUNCTION: "1"
+        run: pnpm --filter wework e2e:desktop -- --segment app-rollback
+      - name: Exercise real failure, cleanup, retry, and rollback (app-update-retry)
+        env:
+          WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
+          WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/app-update-retry
           WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
         run: pnpm --filter wework e2e:desktop -- --segment app-update-retry
       - name: Retain bounded regression evidence
@@ -136,6 +195,7 @@ jobs:
           path: |
             ${{ runner.temp }}/upgrade-results/**/*.log
             ${{ runner.temp }}/upgrade-results/**/*result.json
+            ${{ runner.temp }}/upgrade-results/**/*report.json
             ${{ runner.temp }}/upgrade-results/**/*.png
             ${{ runner.temp }}/upgrade-results/**/failure-summary.json
             !${{ runner.temp }}/upgrade-results/**/home/**

@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
+import { cpSync, symlinkSync } from 'node:fs'
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readlink,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
+
+const execFileAsync = promisify(execFile)
+
+async function createDanglingJunction(linkPath, missingTargetPath) {
+  await mkdir(missingTargetPath, { recursive: true })
+  await rm(linkPath, { recursive: true, force: true })
+  await symlink(missingTargetPath, linkPath, 'junction')
+  await rm(missingTargetPath, { recursive: true, force: true })
+}
+
+async function inspectLinkTypePs(linkPath) {
+  const dir = dirname(linkPath)
+  const name = linkPath.slice(dir.length + 1)
+  const b64 = s => Buffer.from(s, 'utf8').toString('base64')
+  const ps = [
+    '$utf8 = [System.Text.Encoding]::UTF8',
+    `[Console]::OutputEncoding = $utf8`,
+    `$d = $utf8.GetString([Convert]::FromBase64String('${b64(dir)}'))`,
+    `$n = $utf8.GetString([Convert]::FromBase64String('${b64(name)}'))`,
+    `$e = Get-ChildItem -LiteralPath $d -Filter $n -Force -ErrorAction SilentlyContinue | Select-Object -First 1`,
+    `if (-not $e) { Write-Output 'MISSING' } else { Write-Output ($e.LinkType + '|' + ($e.Target -join ',')) }`,
+  ].join('\n')
+  const { stdout } = await execFileAsync(
+    join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+    ['-NoProfile', '-NonInteractive', '-Command', ps],
+    { encoding: 'utf8', windowsHide: true }
+  )
+  const [linkType, ...rest] = stdout.trim().split('|')
+  return { linkType: linkType || '', target: rest.join('|') }
+}
+
+async function setupFixtures(workDir) {
+  const externalRuntime = join(workDir, 'external-runtime', 'node_modules')
+  const fixtureSource = join(workDir, 'fixture-source')
+  const benchBase = join(workDir, 'bench-base')
+
+  await rm(workDir, { recursive: true, force: true })
+  await mkdir(externalRuntime, { recursive: true })
+  await mkdir(fixtureSource, { recursive: true })
+  await mkdir(benchBase, { recursive: true })
+
+  // External managed runtime dependencies (matching core-dsh-runtime.ts junctions)
+  for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
+    const pkgDir = join(externalRuntime, pkg)
+    await mkdir(pkgDir, { recursive: true })
+    await writeFile(join(pkgDir, 'package.json'), JSON.stringify({ name: pkg, version: '1.0.0' }))
+    await writeFile(join(pkgDir, 'index.js'), `module.exports = '${pkg}'\n`)
+  }
+
+  // Build fixtureSource with all real Windows link topologies
+  await writeFile(
+    join(fixtureSource, 'package.json'),
+    JSON.stringify({ name: 'wework-core', version: '0.6.5', dependencies: {} }, null, 2)
+  )
+  await writeFile(
+    join(fixtureSource, '.wework-core-plugins.json'),
+    JSON.stringify({ version: 1, order: [], disabled: [] })
+  )
+  const runtimeDepsDir = join(
+    fixtureSource,
+    'node_modules',
+    '@wegent',
+    'dsh-plugin-runtime',
+    'node_modules'
+  )
+  await mkdir(runtimeDepsDir, { recursive: true })
+  for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
+    await symlink(join(externalRuntime, pkg), join(runtimeDepsDir, pkg), 'junction')
+  }
+
+  // Native dangling NTFS junctions (no trailing separator), ASCII + Unicode Chinese
+  await createDanglingJunction(
+    join(fixtureSource, 'dangling-junction'),
+    join(workDir, 'deleted-target-ascii')
+  )
+  await createDanglingJunction(
+    join(fixtureSource, '中文悬空联接'),
+    join(workDir, 'deleted-target-chinese')
+  )
+
+  // Real relative directory symlinks + duplicate aliases + 6-layer acyclic DAG (created as admin)
+  const realDir = join(fixtureSource, 'real-dir')
+  await mkdir(realDir, { recursive: true })
+  await writeFile(join(realDir, 'data.txt'), 'inside-real-dir')
+  await symlink('real-dir', join(fixtureSource, 'rel-alias-a'), 'dir')
+  await symlink('real-dir', join(fixtureSource, 'rel-alias-b'), 'dir')
+
+  const dagRoot = join(fixtureSource, 'dag')
+  await mkdir(join(dagRoot, 'layer-0'), { recursive: true })
+  await writeFile(join(dagRoot, 'layer-0', 'leaf.txt'), 'dag-leaf-ok')
+  for (let i = 1; i <= 6; i++) {
+    await symlink(`layer-${i - 1}`, join(dagRoot, `layer-${i}`), 'dir')
+  }
+
+  // Dangling relative directory symlink
+  await symlink('missing-rel-dir', join(fixtureSource, 'dangling-rel-dir'), 'dir')
+
+  // Live file symlink
+  await writeFile(join(fixtureSource, 'live-file.txt'), 'live-file-payload')
+  await symlink('live-file.txt', join(fixtureSource, 'live-file-link.txt'), 'file')
+
+  // Realistic regular file tree (300 files across subdirectories)
+  for (let d = 0; d < 10; d++) {
+    const sub = join(fixtureSource, 'bulk', `dir-${d}`)
+    await mkdir(sub, { recursive: true })
+    for (let f = 0; f < 30; f++) {
+      await writeFile(join(sub, `file-${f}.txt`), `payload-${d}-${f}\n`)
+    }
+  }
+
+  // Build benchBase simulating a realistic wework-core profile (~600 files + 3 live DSH junctions)
+  await writeFile(
+    join(benchBase, 'package.json'),
+    JSON.stringify({ name: 'wework-core', version: '0.6.5', dependencies: {} }, null, 2)
+  )
+  const benchDeps = join(
+    benchBase,
+    'node_modules',
+    '@wegent',
+    'dsh-plugin-runtime',
+    'node_modules'
+  )
+  await mkdir(benchDeps, { recursive: true })
+  for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
+    await symlink(join(externalRuntime, pkg), join(benchDeps, pkg), 'junction')
+  }
+  for (let d = 0; d < 20; d++) {
+    const sub = join(benchBase, 'plugins', `pkg-${d}`)
+    await mkdir(sub, { recursive: true })
+    for (let f = 0; f < 30; f++) {
+      await writeFile(join(sub, `mod-${f}.js`), `export const v = ${d * 100 + f}\n`.repeat(16))
+    }
+  }
+
+  console.log(`[setup] Fixtures created under ${workDir}`)
+}
+
+async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
+  assert.equal(process.platform, 'win32', 'Must run on Windows')
+
+  // 1. Prove genuinely unprivileged Windows standard user account
+  const { stdout: whoamiOut } = await execFileAsync('whoami', [], { encoding: 'utf8' })
+  const { stdout: groupsOut } = await execFileAsync('whoami', ['/groups'], { encoding: 'utf8' })
+  const { stdout: privOut } = await execFileAsync('whoami', ['/priv'], { encoding: 'utf8' })
+  const user = whoamiOut.trim()
+  const hasAdminsGroup = groupsOut.includes('S-1-5-32-544')
+  const hasSymlinkPriv = privOut.includes('SeCreateSymbolicLinkPrivilege')
+  console.log(`[std-user] Running as: ${user}`)
+  console.log(`[std-user] Administrators SID present: ${hasAdminsGroup}`)
+  console.log(`[std-user] SeCreateSymbolicLinkPrivilege present: ${hasSymlinkPriv}`)
+  assert.equal(hasAdminsGroup, false, 'Expected standard user without Administrators group')
+  assert.equal(hasSymlinkPriv, false, 'Expected standard user without SeCreateSymbolicLinkPrivilege')
+
+  // 2. Prove bare fs.symlink('dir') and Node fs.cp both fail with EPERM under this account
+  const epermProbeDir = join(workDir, 'eperm-probe')
+  await mkdir(join(epermProbeDir, 'target'), { recursive: true })
+  let symlinkErrCode = null
+  try {
+    symlinkSync(join(epermProbeDir, 'target'), join(epermProbeDir, 'link'), 'dir')
+  } catch (error) {
+    symlinkErrCode = error?.code
+  }
+  assert.equal(symlinkErrCode, 'EPERM', `Expected EPERM on bare dir symlink, got ${symlinkErrCode}`)
+
+  let fsCpErrCode = null
+  try {
+    cpSync(join(workDir, 'fixture-source'), join(workDir, 'fscp-should-fail'), {
+      recursive: true,
+      verbatimSymlinks: true,
+    })
+  } catch (error) {
+    fsCpErrCode = error?.code
+  }
+  assert.equal(fsCpErrCode, 'EPERM', `Expected EPERM on Node fs.cp, got ${fsCpErrCode}`)
+  console.log(
+    `[std-user] Reproduced production EPERM: symlink=${symlinkErrCode}, fs.cp=${fsCpErrCode}`
+  )
+
+  // 3. Load actual packaged 0.6.6 runtime modules from app.asar
+  const pair = JSON.parse(await readFile(pairJsonPath, 'utf8'))
+  const targetResources = join(dirname(pair.to.executable), 'resources')
+  const physicalMod = await import(
+    pathToFileURL(join(targetResources, 'app.asar', 'dist', 'runtime', 'physical-release-files.js'))
+      .href
+  )
+  const profileMod = await import(
+    pathToFileURL(join(targetResources, 'app.asar', 'dist', 'runtime', 'release-profile.js')).href
+  )
+  const { copyPhysicalRelease } = physicalMod
+  const { cloneReleaseProfile } = profileMod
+
+  // 4. Exercise staging -> finalDestination rename with all edge cases under standard user
+  const fixtureSource = join(workDir, 'fixture-source')
+  const staging = join(workDir, 'profile.staging')
+  const finalProfile = join(workDir, 'profile')
+  const startedStaging = performance.now()
+  await cloneReleaseProfile(fixtureSource, staging, { finalDestination: finalProfile })
+  await rename(staging, finalProfile)
+  const stagingElapsedMs = Math.round(performance.now() - startedStaging)
+  console.log(`[std-user] cloneReleaseProfile + rename succeeded in ${stagingElapsedMs} ms`)
+
+  // Verify external NTFS junctions (ajv, ajv-formats, semver)
+  for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
+    const depPath = join(
+      finalProfile,
+      'node_modules',
+      '@wegent',
+      'dsh-plugin-runtime',
+      'node_modules',
+      pkg
+    )
+    const info = await inspectLinkTypePs(depPath)
+    assert.equal(info.linkType, 'Junction', `Expected ${pkg} to remain Junction, got ${info.linkType}`)
+    const pkgJson = JSON.parse(await readFile(join(depPath, 'package.json'), 'utf8'))
+    assert.equal(pkgJson.name, pkg)
+  }
+
+  // Verify native dangling NTFS junctions (ASCII + Chinese Unicode) preserved as Junction
+  for (const linkName of ['dangling-junction', '中文悬空联接']) {
+    const linkPath = join(finalProfile, linkName)
+    const stat = await lstat(linkPath)
+    assert.ok(stat.isSymbolicLink(), `Expected ${linkName} to be a reparse link`)
+    const info = await inspectLinkTypePs(linkPath)
+    assert.equal(
+      info.linkType,
+      'Junction',
+      `Expected dangling ${linkName} to remain Junction, got ${info.linkType}`
+    )
+  }
+
+  // Verify relative aliases + 6-layer DAG remain readable after staging -> finalProfile rename
+  assert.equal(
+    await readFile(join(finalProfile, 'rel-alias-a', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
+    await readFile(join(finalProfile, 'rel-alias-b', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
+    await readFile(join(finalProfile, 'dag', 'layer-6', 'leaf.txt'), 'utf8'),
+    'dag-leaf-ok'
+  )
+  const aliasTarget = await readlink(join(finalProfile, 'rel-alias-a'))
+  assert.ok(
+    !aliasTarget.includes('profile.staging'),
+    `Relative alias must not point to profile.staging: ${aliasTarget}`
+  )
+  assert.ok(
+    aliasTarget.toLowerCase().includes(finalProfile.toLowerCase()),
+    `Relative alias must anchor to finalDestination: ${aliasTarget}`
+  )
+
+  // Verify dangling relative dir symlink converted to Junction anchored to finalProfile
+  const danglingRelInfo = await inspectLinkTypePs(join(finalProfile, 'dangling-rel-dir'))
+  assert.equal(danglingRelInfo.linkType, 'Junction')
+
+  // Verify live file symlink fell back to copied file
+  assert.equal(
+    await readFile(join(finalProfile, 'live-file-link.txt'), 'utf8'),
+    'live-file-payload'
+  )
+  console.log('[std-user] All functional assertions passed under standard Windows user')
+
+  // 5. Measure exact profile-copy timing with 0, 1, 5, 20, 50 native dangling NTFS junctions
+  const benchBase = join(workDir, 'bench-base')
+  const counts = [0, 1, 5, 20, 50]
+  const iterations = 3
+  const benchmarks = []
+
+  for (const count of counts) {
+    const src = join(workDir, `bench-src-${count}`)
+    await copyPhysicalRelease(benchBase, src)
+    for (let i = 0; i < count; i++) {
+      await createDanglingJunction(
+        join(src, i === 0 ? '中文悬空基准联接' : `dangling-bench-${i}`),
+        join(workDir, `bench-deleted-${count}-${i}`)
+      )
+    }
+    const samplesMs = []
+    for (let iter = 0; iter < iterations; iter++) {
+      const dst = join(workDir, `bench-dst-${count}-${iter}`)
+      const t0 = performance.now()
+      await copyPhysicalRelease(src, dst)
+      const elapsed = Math.round((performance.now() - t0) * 10) / 10
+      samplesMs.push(elapsed)
+      // Sanity check dangling junctions survived copy
+      if (count > 0 && iter === 0) {
+        const info = await inspectLinkTypePs(join(dst, '中文悬空基准联接'))
+        assert.equal(info.linkType, 'Junction')
+      }
+      await rm(dst, { recursive: true, force: true })
+    }
+    const sorted = [...samplesMs].sort((a, b) => a - b)
+    const medianMs = sorted[Math.floor(sorted.length / 2)]
+    benchmarks.push({ danglingJunctions: count, samplesMs, medianMs })
+    console.log(
+      `[bench] danglingJunctions=${count}: samplesMs=[${samplesMs.join(', ')}] medianMs=${medianMs}`
+    )
+  }
+
+  const baseMedian = benchmarks[0].medianMs
+  const oneMedian = benchmarks[1].medianMs
+  const fiftyMedian = benchmarks[benchmarks.length - 1].medianMs
+  const perExtraLinkMs =
+    Math.round(((fiftyMedian - oneMedian) / (50 - 1)) * 100) / 100
+
+  const report = {
+    user,
+    hasAdminsGroup,
+    hasSymlinkPriv,
+    reproducedEperm: {
+      bareDirSymlink: symlinkErrCode,
+      nodeFsCp: fsCpErrCode,
+    },
+    packagedTargetVersion: pair.to.version,
+    packagedTargetSha256: pair.to.sha256,
+    stagingRenameElapsedMs: stagingElapsedMs,
+    functionalAssertions: 'PASSED',
+    danglingJunctionBenchmarks: benchmarks,
+    summary: {
+      baseline0DanglingMedianMs: baseMedian,
+      firstDanglingOverheadMs: Math.round((oneMedian - baseMedian) * 10) / 10,
+      fiftyDanglingMedianMs: fiftyMedian,
+      incrementalMsPerAdditionalDanglingJunction: perExtraLinkMs,
+    },
+  }
+
+  await mkdir(dirname(reportJsonPath), { recursive: true })
+  await writeFile(reportJsonPath, JSON.stringify(report, null, 2) + '\n')
+  console.log('[std-user] Report written:', JSON.stringify(report, null, 2))
+}
+
+const [mode, ...args] = process.argv.slice(2)
+if (mode === '--setup' && args.length === 1) {
+  await setupFixtures(resolve(args[0]))
+} else if (mode === '--run' && args.length === 3) {
+  await runAsStandardUser(resolve(args[0]), resolve(args[1]), resolve(args[2]))
+} else {
+  throw new Error('Usage: --setup <workDir> | --run <workDir> <pairJson> <reportJson>')
+}

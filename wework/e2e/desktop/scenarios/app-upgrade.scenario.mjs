@@ -388,11 +388,23 @@ export async function createDesktopScenario(options) {
         }
         if (snapshot) await saveInstalledSourceSnapshot(snapshot)
       }
-      if (!options.preparationOnly)
+      if (!options.preparationOnly) {
         await installPreparedSource(
           join(root, 'slots/source-preparation'),
           electronUserDataDirectory
         )
+        if (process.platform === 'win32' && process.env.WEWORK_E2E_PLANT_DANGLING_JUNCTION === '1') {
+          for (const linkName of ['dangling-e2e-junction', '中文悬空联接']) {
+            const tempTarget = join(resultDir, `dangling-target-${linkName}`)
+            const linkPath = join(profile, linkName)
+            await mkdir(tempTarget, { recursive: true })
+            await rm(linkPath, { recursive: true, force: true })
+            await symlink(tempTarget, linkPath, 'junction')
+            await rm(tempTarget, { recursive: true, force: true })
+          }
+          console.log('[upgrade-e2e] Planted native Windows dangling junctions in source profile')
+        }
+      }
       console.log('[upgrade-e2e] Installed source prepared from its delivered package')
       if (pair.immutableRuntimeCache && !options.preparationOnly) {
         // This store contains immutable programs only. Source/target catalogs,
