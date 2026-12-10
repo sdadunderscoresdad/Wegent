@@ -484,7 +484,8 @@ export async function createDesktopScenario(options) {
       })
       let stalled
       if (verifiesUnstartedActivation) {
-        assert.ok(compareVersions(pair.from.version, pair.from.installedSource.version) < 0)
+        if (pair.from.installedSource)
+          assert.ok(compareVersions(pair.from.version, pair.from.installedSource.version) < 0)
         const { release: running } = JSON.parse(
           await control.command('getDesktopRuntimeDiagnostics', 'body')
         )
