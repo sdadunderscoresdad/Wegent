@@ -499,21 +499,38 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     `[std-user] Installer takeover -> online upgrade -> rollback PASSED (retainReleaseProfile=${retainElapsedMs} ms)`
   )
 
-  // 4d. Simulated mid-swap crash + pending relocation journal recovery under unprivileged weworkstd
+  // 4d. Simulated mid-swap crash inside a dedicated transaction dir + pending relocation journal
+  //     recovery under unprivileged weworkstd, ensuring ordinary suffix-named user files stay untouched.
   const crashDataDir = join(workDir, 'crash-recovery-data')
   const crashProfile = join(crashDataDir, 'releases', 'slots', 'installed-crash', 'retained-profile-crash')
   const preCrashOldRoot = join(crashDataDir, 'releases', 'slots', 'installed-crash', 'profile')
+  const txDirName = '.wework-profile-relocation-stduser-tx'
+  const txDirPath = join(crashProfile, txDirName)
   await mkdir(join(crashProfile, 'real-dir'), { recursive: true })
+  await mkdir(txDirPath, { recursive: true })
   await writeFile(join(crashProfile, 'package.json'), JSON.stringify({ name: 'crash-recovered' }))
   await writeFile(join(crashProfile, 'real-dir', 'data.txt'), 'crash-recovered-data')
-  // Un-relocated link still targeting pre-rename root + mid-swap pending temp pair
+  // Un-relocated link still targeting pre-rename root + mid-swap slot inside txDir
   await symlink(join(preCrashOldRoot, 'real-dir'), join(crashProfile, 'pending-alias'), 'junction')
-  const midSwapPath = join(crashProfile, 'mid-swap-alias')
-  await symlink(join(crashProfile, 'real-dir'), `${midSwapPath}.wework-relocate-new.tmp`, 'junction')
-  await symlink(join(preCrashOldRoot, 'real-dir'), `${midSwapPath}.wework-relocate-old.tmp`, 'junction')
+  await writeFile(
+    join(txDirPath, 'slot-std.meta'),
+    JSON.stringify({ relPath: 'mid-swap-alias' })
+  )
+  await symlink(join(crashProfile, 'real-dir'), join(txDirPath, 'slot-std.new'), 'junction')
+  await symlink(join(preCrashOldRoot, 'real-dir'), join(txDirPath, 'slot-std.old'), 'junction')
+  // Ordinary user files matching legacy temp suffixes must never be deleted or renamed.
+  const userNewLikeFile = join(crashProfile, 'user-note.wework-relocate-new.tmp')
+  const userOldLikeFile = join(crashProfile, 'user-note.wework-relocate-old.tmp')
+  await writeFile(userNewLikeFile, 'keep-user-new-like')
+  await writeFile(userOldLikeFile, 'keep-user-old-like')
   await writeFile(
     join(crashProfile, '.wework-profile-relocation.json'),
-    JSON.stringify({ version: 1, oldRoots: [preCrashOldRoot], target: crashProfile })
+    JSON.stringify({
+      version: 2,
+      oldRoots: [preCrashOldRoot],
+      target: crashProfile,
+      txDir: txDirName,
+    })
   )
   await selectReleaseProfile(
     crashDataDir,
@@ -529,12 +546,68 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     await readFile(join(crashLive, 'pending-alias', 'data.txt'), 'utf8'),
     'crash-recovered-data'
   )
+  assert.equal(await readFile(userNewLikeFile, 'utf8'), 'keep-user-new-like')
+  assert.equal(await readFile(userOldLikeFile, 'utf8'), 'keep-user-old-like')
+  await assert.rejects(lstat(join(crashProfile, 'user-note')), { code: 'ENOENT' })
   await assert.rejects(lstat(join(crashProfile, '.wework-profile-relocation.json')), {
     code: 'ENOENT',
   })
-  await assert.rejects(lstat(`${midSwapPath}.wework-relocate-new.tmp`), { code: 'ENOENT' })
-  await assert.rejects(lstat(`${midSwapPath}.wework-relocate-old.tmp`), { code: 'ENOENT' })
-  console.log('[std-user] Mid-swap crash & journal recovery PASSED under standard Windows user')
+  await assert.rejects(lstat(txDirPath), { code: 'ENOENT' })
+  console.log('[std-user] Mid-swap txDir crash recovery & user-file safety PASSED under standard Windows user')
+
+  // 4e. Installer takeover retry after interruption right after moving wework-core into legacy-profile
+  //     (pointer missing, legacy-profile relocation unfinished): retry must relocate legacy-profile
+  //     before publishing wework-core -> target so legacy aliases never read target's data.
+  const retryDataDir = join(workDir, 'installer-retry-data')
+  const retryStore = new ReleaseStore(join(retryDataDir, 'releases'))
+  const retryLive = currentCoreProfile(retryDataDir)
+  const retrySourceRelease = {
+    schemaVersion: 1,
+    id: 'release-0.6.5-retry',
+    version: '0.6.5',
+    executable: pair.from.executable,
+    resources: join(dirname(pair.from.executable), 'resources'),
+    runtimeRoot: join(retryDataDir, 'managed-runtimes', 'dsh'),
+    profileRoot: retryLive,
+    dataSchema: 1,
+    readableDataSchemas: [1],
+  }
+  await retryStore.save(retrySourceRelease)
+  await writeFile(join(retryStore.root, 'active'), retrySourceRelease.id)
+  const retryInstalledId = windowsInstallationId('0.6.6', '134000000000012399')
+  const retryTarget = join(retryStore.slot(retryInstalledId), 'profile')
+  const retryLegacy = join(retryStore.root, 'legacy-profile')
+  await mkdir(join(retryLegacy, 'nested', 'real-dir'), { recursive: true })
+  await writeFile(join(retryLegacy, 'package.json'), JSON.stringify({ name: 'legacy-interrupted' }))
+  await writeFile(join(retryLegacy, 'nested', 'real-dir', 'data.txt'), 'legacy-only-stduser-data')
+  await symlink(join(retryLive, 'nested', 'real-dir'), join(retryLegacy, 'nested', 'alias'), 'junction')
+  await writeFile(
+    join(retryLegacy, '.wework-profile-relocation.json'),
+    JSON.stringify({
+      version: 2,
+      oldRoots: [retryLive],
+      target: retryLegacy,
+      txDir: '.wework-profile-relocation-retry-stduser',
+    })
+  )
+  await mkdir(join(retryTarget, 'nested', 'real-dir'), { recursive: true })
+  await writeFile(join(retryTarget, 'package.json'), JSON.stringify({ name: 'staged-target' }))
+  await writeFile(join(retryTarget, 'nested', 'real-dir', 'data.txt'), 'staged-new-stduser-data')
+  await writeFile(join(retryStore.slot(retryInstalledId), 'profile-staged'), retrySourceRelease.id)
+
+  await prepareWindowsInstallationProfile(retryStore, retryDataDir, retryInstalledId)
+  assert.equal(
+    await readFile(join(retryLive, 'nested', 'real-dir', 'data.txt'), 'utf8'),
+    'staged-new-stduser-data'
+  )
+  assert.equal(
+    await readFile(join(retryLegacy, 'nested', 'alias', 'data.txt'), 'utf8'),
+    'legacy-only-stduser-data'
+  )
+  await assert.rejects(lstat(join(retryLegacy, '.wework-profile-relocation.json')), {
+    code: 'ENOENT',
+  })
+  console.log('[std-user] Post-move baseline recovery on installer retry PASSED under standard Windows user')
   console.log('[std-user] All functional assertions passed under standard Windows user')
 
   // 5. Measure exact profile-copy timing:
@@ -613,6 +686,7 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     consecutiveUpgradeAfterPruneAssertions: 'PASSED',
     installerTakeoverUpgradeRollbackAssertions: 'PASSED',
     midSwapCrashRecoveryAssertions: 'PASSED',
+    postMoveBaselineRetryAssertions: 'PASSED',
     danglingJunctionBenchmarks: benchmarks,
     summary: {
       noLinksMedianMs: noLinkMedian,
