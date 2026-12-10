@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { cpSync, symlinkSync } from 'node:fs'
+import { symlinkSync } from 'node:fs'
 import {
+  cp,
   lstat,
   mkdir,
   readFile,
@@ -49,11 +50,13 @@ async function setupFixtures(workDir) {
   const externalRuntime = join(workDir, 'external-runtime', 'node_modules')
   const fixtureSource = join(workDir, 'fixture-source')
   const benchBase = join(workDir, 'bench-base')
+  const benchNoLinks = join(workDir, 'bench-no-links')
 
   await rm(workDir, { recursive: true, force: true })
   await mkdir(externalRuntime, { recursive: true })
   await mkdir(fixtureSource, { recursive: true })
   await mkdir(benchBase, { recursive: true })
+  await mkdir(benchNoLinks, { recursive: true })
 
   // External managed runtime dependencies (matching core-dsh-runtime.ts junctions)
   for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
@@ -142,9 +145,13 @@ async function setupFixtures(workDir) {
   }
   for (let d = 0; d < 20; d++) {
     const sub = join(benchBase, 'plugins', `pkg-${d}`)
+    const noLinkSub = join(benchNoLinks, 'plugins', `pkg-${d}`)
     await mkdir(sub, { recursive: true })
+    await mkdir(noLinkSub, { recursive: true })
     for (let f = 0; f < 30; f++) {
-      await writeFile(join(sub, `mod-${f}.js`), `export const v = ${d * 100 + f}\n`.repeat(16))
+      const content = `export const v = ${d * 100 + f}\n`.repeat(16)
+      await writeFile(join(sub, `mod-${f}.js`), content)
+      await writeFile(join(noLinkSub, `mod-${f}.js`), content)
     }
   }
 
@@ -179,17 +186,22 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
   assert.equal(symlinkErrCode, 'EPERM', `Expected EPERM on bare dir symlink, got ${symlinkErrCode}`)
 
   let fsCpErrCode = null
+  let fsCpErrMessage = ''
   try {
-    cpSync(join(workDir, 'fixture-source'), join(workDir, 'fscp-should-fail'), {
+    await cp(join(workDir, 'fixture-source'), join(workDir, 'fscp-should-fail'), {
       recursive: true,
       verbatimSymlinks: true,
     })
   } catch (error) {
-    fsCpErrCode = error?.code
+    fsCpErrCode = error?.code || (error?.errno === -4048 ? 'EPERM' : '')
+    fsCpErrMessage = String(error?.message || '')
   }
-  assert.equal(fsCpErrCode, 'EPERM', `Expected EPERM on Node fs.cp, got ${fsCpErrCode}`)
+  assert.ok(
+    fsCpErrCode === 'EPERM' || fsCpErrMessage.includes('EPERM'),
+    `Expected EPERM on Node fs.promises.cp, got code=${fsCpErrCode} message=${fsCpErrMessage}`
+  )
   console.log(
-    `[std-user] Reproduced production EPERM: symlink=${symlinkErrCode}, fs.cp=${fsCpErrCode}`
+    `[std-user] Reproduced production EPERM: symlink=${symlinkErrCode}, fs.promises.cp=${fsCpErrCode || fsCpErrMessage}`
   )
 
   // 3. Load actual packaged 0.6.6 runtime modules from app.asar
@@ -278,11 +290,27 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
   )
   console.log('[std-user] All functional assertions passed under standard Windows user')
 
-  // 5. Measure exact profile-copy timing with 0, 1, 5, 20, 50 native dangling NTFS junctions
+  // 5. Measure exact profile-copy timing:
+  //    - 0 links (PowerShell never spawned)
+  //    - 3 live junctions + 0, 1, 5, 20, 50 native dangling NTFS junctions
   const benchBase = join(workDir, 'bench-base')
+  const benchNoLinks = join(workDir, 'bench-no-links')
   const counts = [0, 1, 5, 20, 50]
   const iterations = 3
   const benchmarks = []
+
+  const noLinkSamples = []
+  for (let iter = 0; iter < iterations; iter++) {
+    const dst = join(workDir, `bench-dst-nolinks-${iter}`)
+    const t0 = performance.now()
+    await copyPhysicalRelease(benchNoLinks, dst)
+    noLinkSamples.push(Math.round((performance.now() - t0) * 10) / 10)
+    await rm(dst, { recursive: true, force: true })
+  }
+  const noLinkMedian = [...noLinkSamples].sort((a, b) => a - b)[Math.floor(iterations / 2)]
+  console.log(
+    `[bench] noLinks(0 live, 0 dangling): samplesMs=[${noLinkSamples.join(', ')}] medianMs=${noLinkMedian}`
+  )
 
   for (const count of counts) {
     const src = join(workDir, `bench-src-${count}`)
@@ -335,8 +363,9 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     functionalAssertions: 'PASSED',
     danglingJunctionBenchmarks: benchmarks,
     summary: {
-      baseline0DanglingMedianMs: baseMedian,
-      firstDanglingOverheadMs: Math.round((oneMedian - baseMedian) * 10) / 10,
+      noLinksMedianMs: noLinkMedian,
+      baseline3Live0DanglingMedianMs: baseMedian,
+      firstDanglingDeltaVsBaselineMs: Math.round((oneMedian - baseMedian) * 10) / 10,
       fiftyDanglingMedianMs: fiftyMedian,
       incrementalMsPerAdditionalDanglingJunction: perExtraLinkMs,
     },
