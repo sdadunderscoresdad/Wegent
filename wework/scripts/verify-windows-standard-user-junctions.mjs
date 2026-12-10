@@ -214,8 +214,19 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
   const profileMod = await import(
     pathToFileURL(join(targetResources, 'app.asar', 'dist', 'runtime', 'release-profile.js')).href
   )
+  const storeMod = await import(
+    pathToFileURL(join(targetResources, 'app.asar', 'dist', 'runtime', 'release-store.js')).href
+  )
+  const installMod = await import(
+    pathToFileURL(
+      join(targetResources, 'app.asar', 'dist', 'runtime', 'windows-release-installation.js')
+    ).href
+  )
   const { copyPhysicalRelease } = physicalMod
-  const { cloneReleaseProfile } = profileMod
+  const { cloneReleaseProfile, currentCoreProfile, retainReleaseProfile, selectReleaseProfile } =
+    profileMod
+  const { ReleaseStore } = storeMod
+  const { prepareWindowsInstallationProfile, windowsInstallationId } = installMod
 
   // 4. Exercise staging -> finalDestination rename with all edge cases under standard user
   const fixtureSource = join(workDir, 'fixture-source')
@@ -356,6 +367,116 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
   console.log(
     `[std-user] Consecutive upgrade v1->v2->v3 + intermediate slot prune PASSED in ${consecutiveElapsedMs} ms`
   )
+
+  // 4c. Installer takeover -> online upgrade (retainReleaseProfile -> retained-profile-*) -> rollback
+  //     Uses the real packaged prepareWindowsInstallationProfile, cloneReleaseProfile,
+  //     retainReleaseProfile, and selectReleaseProfile under unprivileged weworkstd.
+  const takeoverDataDir = join(workDir, 'takeover-data')
+  const takeoverStore = new ReleaseStore(join(takeoverDataDir, 'releases'))
+  const initialLive = currentCoreProfile(takeoverDataDir)
+  await mkdir(dirname(initialLive), { recursive: true })
+  await symlink(fixtureSource, initialLive, 'junction')
+  const v1Release = {
+    schemaVersion: 1,
+    id: 'release-0.6.5',
+    version: '0.6.5',
+    executable: pair.from.executable,
+    resources: join(dirname(pair.from.executable), 'resources'),
+    runtimeRoot: join(takeoverDataDir, 'managed-runtimes', 'dsh'),
+    profileRoot: fixtureSource,
+    dataSchema: 1,
+    readableDataSchemas: [1],
+  }
+  await takeoverStore.save(v1Release)
+  await writeFile(join(takeoverStore.root, 'active'), v1Release.id)
+
+  const installedId = windowsInstallationId('0.6.6', '134000000000012345')
+  await prepareWindowsInstallationProfile(takeoverStore, takeoverDataDir, installedId)
+  const installedProfile = join(takeoverStore.slot(installedId), 'profile')
+  assert.equal(
+    await readFile(join(initialLive, 'rel-alias-a', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
+    await readFile(join(initialLive, 'dag', 'layer-6', 'leaf.txt'), 'utf8'),
+    'dag-leaf-ok'
+  )
+
+  // Online update out of the installed-* release: clone to online slot, retain installed profile
+  // into retained-profile-*, switch live to online slot, mutate it, then roll back.
+  const onlineProfile = join(takeoverStore.slot('online-0.6.7'), 'profile')
+  await cloneReleaseProfile(initialLive, onlineProfile)
+  await writeFile(join(onlineProfile, 'real-dir', 'data.txt'), 'online-0.6.7-data')
+  const retainedProfile = join(takeoverStore.slot(installedId), 'retained-profile-e2e')
+  const startedRetain = performance.now()
+  await retainReleaseProfile(takeoverDataDir, retainedProfile)
+  const retainElapsedMs = Math.round(performance.now() - startedRetain)
+  await selectReleaseProfile(
+    takeoverDataDir,
+    onlineProfile,
+    join(takeoverStore.root, 'legacy-profile')
+  )
+  assert.equal(
+    await readFile(join(initialLive, 'rel-alias-a', 'data.txt'), 'utf8'),
+    'online-0.6.7-data'
+  )
+
+  // Roll back to retained-profile-* and delete the online slot.
+  await selectReleaseProfile(
+    takeoverDataDir,
+    retainedProfile,
+    join(takeoverStore.root, 'legacy-profile')
+  )
+  await rm(onlineProfile, { recursive: true, force: true })
+
+  // Every original alias in the rolled-back retained-profile-* must remain readable and anchored there.
+  assert.equal(
+    await readFile(join(initialLive, 'rel-alias-a', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
+    await readFile(join(initialLive, 'rel-alias-b', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
+    await readFile(join(initialLive, 'dag', 'layer-6', 'leaf.txt'), 'utf8'),
+    'dag-leaf-ok'
+  )
+  const retainedAliasTarget = await readlink(join(retainedProfile, 'rel-alias-a'))
+  assert.ok(
+    !retainedAliasTarget.toLowerCase().includes(installedProfile.toLowerCase() + '\\'),
+    `retained alias must not reference pre-rename installed profile: ${retainedAliasTarget}`
+  )
+  assert.ok(
+    retainedAliasTarget.toLowerCase().includes(retainedProfile.toLowerCase()),
+    `retained alias must anchor to retained-profile-*: ${retainedAliasTarget}`
+  )
+  const retainedDanglingRelTarget = await readlink(join(retainedProfile, 'dangling-rel-dir'))
+  assert.ok(
+    retainedDanglingRelTarget.toLowerCase().includes(retainedProfile.toLowerCase()),
+    `retained dangling internal junction must relocate to retained-profile-*: ${retainedDanglingRelTarget}`
+  )
+  for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
+    const depPath = join(
+      retainedProfile,
+      'node_modules',
+      '@wegent',
+      'dsh-plugin-runtime',
+      'node_modules',
+      pkg
+    )
+    const info = await inspectLinkTypePs(depPath)
+    assert.equal(info.linkType, 'Junction')
+    const pkgJson = JSON.parse(await readFile(join(depPath, 'package.json'), 'utf8'))
+    assert.equal(pkgJson.name, pkg)
+  }
+  for (const linkName of ['dangling-junction', '中文悬空联接']) {
+    const info = await inspectLinkTypePs(join(retainedProfile, linkName))
+    assert.equal(info.linkType, 'Junction')
+  }
+  console.log(
+    `[std-user] Installer takeover -> online upgrade -> rollback PASSED (retainReleaseProfile=${retainElapsedMs} ms)`
+  )
   console.log('[std-user] All functional assertions passed under standard Windows user')
 
   // 5. Measure exact profile-copy timing:
@@ -429,8 +550,10 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     packagedTargetSha256: pair.to.sha256,
     stagingRenameElapsedMs: stagingElapsedMs,
     consecutiveUpgradeAfterPruneElapsedMs: consecutiveElapsedMs,
+    installerTakeoverRetainElapsedMs: retainElapsedMs,
     functionalAssertions: 'PASSED',
     consecutiveUpgradeAfterPruneAssertions: 'PASSED',
+    installerTakeoverUpgradeRollbackAssertions: 'PASSED',
     danglingJunctionBenchmarks: benchmarks,
     summary: {
       noLinksMedianMs: noLinkMedian,
