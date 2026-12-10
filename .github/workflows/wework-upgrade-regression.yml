@@ -134,10 +134,13 @@ jobs:
           $reportPath = Join-Path $workDir 'windows-standard-user-report.json'
 
           $stdUser = 'weworkstd'
-          $stdPass = 'WeworkStd!2026#'
-          net user $stdUser /delete 2>$null | Out-Null
-          net user $stdUser $stdPass /add
-          if ($LASTEXITCODE -ne 0) { throw "Failed to create standard user $stdUser" }
+          $stdPass = 'Wework!2026#'
+          $secPass = ConvertTo-SecureString $stdPass -AsPlainText -Force
+          if (Get-LocalUser -Name $stdUser -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name $stdUser
+          }
+          New-LocalUser -Name $stdUser -Password $secPass -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group 'Users' -Member $stdUser
 
           Start-Service seclogon -ErrorAction SilentlyContinue
           icacls $workDir /grant "${stdUser}:(OI)(CI)F" /T /Q | Out-Null
@@ -152,7 +155,6 @@ jobs:
             "`"$weworkExe`" `"$scriptPath`" --run `"$workDir`" `"$pairPath`" `"$reportPath`""
           ) | Set-Content -Path $wrapperCmd -Encoding ASCII
 
-          $secPass = ConvertTo-SecureString $stdPass -AsPlainText -Force
           $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$stdUser", $secPass)
           $stdoutLog = Join-Path $workDir 'windows-standard-user-stdout.log'
           $stderrLog = Join-Path $workDir 'windows-standard-user-stderr.log'
