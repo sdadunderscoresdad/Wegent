@@ -393,8 +393,15 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
   const installedId = windowsInstallationId('0.6.6', '134000000000012345')
   await prepareWindowsInstallationProfile(takeoverStore, takeoverDataDir, installedId)
   const installedProfile = join(takeoverStore.slot(installedId), 'profile')
+  // Add an absolute junction targeting the logical wework-core entry itself so retainReleaseProfile
+  // must relocate logical-entry links too (not only physical-root links).
+  await symlink(join(initialLive, 'real-dir'), join(installedProfile, 'logical-alias'), 'junction')
   assert.equal(
     await readFile(join(initialLive, 'rel-alias-a', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
+    await readFile(join(initialLive, 'logical-alias', 'data.txt'), 'utf8'),
     'inside-real-dir'
   )
   assert.equal(
@@ -420,6 +427,11 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     await readFile(join(initialLive, 'rel-alias-a', 'data.txt'), 'utf8'),
     'online-0.6.7-data'
   )
+  // While online-0.6.7 is active, retained-profile's logical-alias must stay isolated from online-0.6.7.
+  assert.equal(
+    await readFile(join(retainedProfile, 'logical-alias', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
 
   // Roll back to retained-profile-* and delete the online slot.
   await selectReleaseProfile(
@@ -439,8 +451,17 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     'inside-real-dir'
   )
   assert.equal(
+    await readFile(join(initialLive, 'logical-alias', 'data.txt'), 'utf8'),
+    'inside-real-dir'
+  )
+  assert.equal(
     await readFile(join(initialLive, 'dag', 'layer-6', 'leaf.txt'), 'utf8'),
     'dag-leaf-ok'
+  )
+  const retainedLogicalTarget = await readlink(join(retainedProfile, 'logical-alias'))
+  assert.ok(
+    retainedLogicalTarget.toLowerCase().includes(retainedProfile.toLowerCase()),
+    `retained logical-alias must relocate to retained-profile-*: ${retainedLogicalTarget}`
   )
   const retainedAliasTarget = await readlink(join(retainedProfile, 'rel-alias-a'))
   assert.ok(
@@ -477,6 +498,43 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
   console.log(
     `[std-user] Installer takeover -> online upgrade -> rollback PASSED (retainReleaseProfile=${retainElapsedMs} ms)`
   )
+
+  // 4d. Simulated mid-swap crash + pending relocation journal recovery under unprivileged weworkstd
+  const crashDataDir = join(workDir, 'crash-recovery-data')
+  const crashProfile = join(crashDataDir, 'releases', 'slots', 'installed-crash', 'retained-profile-crash')
+  const preCrashOldRoot = join(crashDataDir, 'releases', 'slots', 'installed-crash', 'profile')
+  await mkdir(join(crashProfile, 'real-dir'), { recursive: true })
+  await writeFile(join(crashProfile, 'package.json'), JSON.stringify({ name: 'crash-recovered' }))
+  await writeFile(join(crashProfile, 'real-dir', 'data.txt'), 'crash-recovered-data')
+  // Un-relocated link still targeting pre-rename root + mid-swap pending temp pair
+  await symlink(join(preCrashOldRoot, 'real-dir'), join(crashProfile, 'pending-alias'), 'junction')
+  const midSwapPath = join(crashProfile, 'mid-swap-alias')
+  await symlink(join(crashProfile, 'real-dir'), `${midSwapPath}.wework-relocate-new.tmp`, 'junction')
+  await symlink(join(preCrashOldRoot, 'real-dir'), `${midSwapPath}.wework-relocate-old.tmp`, 'junction')
+  await writeFile(
+    join(crashProfile, '.wework-profile-relocation.json'),
+    JSON.stringify({ version: 1, oldRoots: [preCrashOldRoot], target: crashProfile })
+  )
+  await selectReleaseProfile(
+    crashDataDir,
+    crashProfile,
+    join(crashDataDir, 'releases', 'legacy-profile')
+  )
+  const crashLive = currentCoreProfile(crashDataDir)
+  assert.equal(
+    await readFile(join(crashLive, 'mid-swap-alias', 'data.txt'), 'utf8'),
+    'crash-recovered-data'
+  )
+  assert.equal(
+    await readFile(join(crashLive, 'pending-alias', 'data.txt'), 'utf8'),
+    'crash-recovered-data'
+  )
+  await assert.rejects(lstat(join(crashProfile, '.wework-profile-relocation.json')), {
+    code: 'ENOENT',
+  })
+  await assert.rejects(lstat(`${midSwapPath}.wework-relocate-new.tmp`), { code: 'ENOENT' })
+  await assert.rejects(lstat(`${midSwapPath}.wework-relocate-old.tmp`), { code: 'ENOENT' })
+  console.log('[std-user] Mid-swap crash & journal recovery PASSED under standard Windows user')
   console.log('[std-user] All functional assertions passed under standard Windows user')
 
   // 5. Measure exact profile-copy timing:
@@ -554,6 +612,7 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     functionalAssertions: 'PASSED',
     consecutiveUpgradeAfterPruneAssertions: 'PASSED',
     installerTakeoverUpgradeRollbackAssertions: 'PASSED',
+    midSwapCrashRecoveryAssertions: 'PASSED',
     danglingJunctionBenchmarks: benchmarks,
     summary: {
       noLinksMedianMs: noLinkMedian,
