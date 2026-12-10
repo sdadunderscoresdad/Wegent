@@ -116,6 +116,8 @@ jobs:
           path: ${{ runner.temp }}/upgrade-target
       - name: Verify hashes and extract the prebuilt pair
         run: node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
+      - name: Run Windows native Vitest runtime unit tests
+        run: pnpm --dir wework/electron exec vitest run src/runtime/physical-release-files.test.ts src/runtime/release-profile.test.ts src/runtime/windows-release-installation.test.ts
       - name: Verify packaged upgrade, dangling junctions, and timing as standard Windows user
         shell: pwsh
         run: |

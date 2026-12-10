@@ -288,6 +288,74 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     await readFile(join(finalProfile, 'live-file-link.txt'), 'utf8'),
     'live-file-payload'
   )
+
+  // 4b. Consecutive upgrade (v2 -> v3.staging -> v3) + prune intermediate v2 slot!
+  //     Mutate v2 data, copy via a live pointer junction (matching wework-core -> slots/v2/profile),
+  //     rename v3.staging -> v3, then DELETE v2 completely and verify every link in v3 stays valid.
+  await writeFile(join(finalProfile, 'real-dir', 'data.txt'), 'v2-mutated-data')
+  const livePointerV2 = join(workDir, 'wework-core-live-v2')
+  await symlink(finalProfile, livePointerV2, 'junction')
+  const stagingV3 = join(workDir, 'profile-v3.staging')
+  const finalProfileV3 = join(workDir, 'profile-v3')
+  const startedConsecutive = performance.now()
+  await cloneReleaseProfile(livePointerV2, stagingV3, { finalDestination: finalProfileV3 })
+  await rename(stagingV3, finalProfileV3)
+  const consecutiveElapsedMs = Math.round(performance.now() - startedConsecutive)
+
+  // Prune intermediate v2 slot and live pointer (simulating old release slot cleanup).
+  await rm(livePointerV2, { recursive: true, force: true })
+  await rm(finalProfile, { recursive: true, force: true })
+
+  // Every internal link in v3 must resolve inside v3 (NOT deleted v2, NOT v3.staging).
+  assert.equal(
+    await readFile(join(finalProfileV3, 'rel-alias-a', 'data.txt'), 'utf8'),
+    'v2-mutated-data'
+  )
+  assert.equal(
+    await readFile(join(finalProfileV3, 'rel-alias-b', 'data.txt'), 'utf8'),
+    'v2-mutated-data'
+  )
+  assert.equal(
+    await readFile(join(finalProfileV3, 'dag', 'layer-6', 'leaf.txt'), 'utf8'),
+    'dag-leaf-ok'
+  )
+  const v3AliasTarget = await readlink(join(finalProfileV3, 'rel-alias-a'))
+  assert.ok(
+    !v3AliasTarget.toLowerCase().includes(finalProfile.toLowerCase() + '\\'),
+    `v3 alias must not reference pruned v2 slot: ${v3AliasTarget}`
+  )
+  assert.ok(
+    v3AliasTarget.toLowerCase().includes(finalProfileV3.toLowerCase()),
+    `v3 alias must anchor to v3 finalDestination: ${v3AliasTarget}`
+  )
+  // Dangling internal junction must relocate from v2 to v3
+  const v3DanglingRelTarget = await readlink(join(finalProfileV3, 'dangling-rel-dir'))
+  assert.ok(
+    v3DanglingRelTarget.toLowerCase().includes(finalProfileV3.toLowerCase()),
+    `v3 dangling internal junction must relocate to v3: ${v3DanglingRelTarget}`
+  )
+  // External junctions and external dangling junctions must still resolve/stay Junction
+  for (const pkg of ['ajv', 'ajv-formats', 'semver']) {
+    const depPath = join(
+      finalProfileV3,
+      'node_modules',
+      '@wegent',
+      'dsh-plugin-runtime',
+      'node_modules',
+      pkg
+    )
+    const info = await inspectLinkTypePs(depPath)
+    assert.equal(info.linkType, 'Junction')
+    const pkgJson = JSON.parse(await readFile(join(depPath, 'package.json'), 'utf8'))
+    assert.equal(pkgJson.name, pkg)
+  }
+  for (const linkName of ['dangling-junction', '中文悬空联接']) {
+    const info = await inspectLinkTypePs(join(finalProfileV3, linkName))
+    assert.equal(info.linkType, 'Junction')
+  }
+  console.log(
+    `[std-user] Consecutive upgrade v1->v2->v3 + intermediate slot prune PASSED in ${consecutiveElapsedMs} ms`
+  )
   console.log('[std-user] All functional assertions passed under standard Windows user')
 
   // 5. Measure exact profile-copy timing:
@@ -360,7 +428,9 @@ async function runAsStandardUser(workDir, pairJsonPath, reportJsonPath) {
     packagedTargetVersion: pair.to.version,
     packagedTargetSha256: pair.to.sha256,
     stagingRenameElapsedMs: stagingElapsedMs,
+    consecutiveUpgradeAfterPruneElapsedMs: consecutiveElapsedMs,
     functionalAssertions: 'PASSED',
+    consecutiveUpgradeAfterPruneAssertions: 'PASSED',
     danglingJunctionBenchmarks: benchmarks,
     summary: {
       noLinksMedianMs: noLinkMedian,
