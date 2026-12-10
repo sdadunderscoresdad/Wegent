@@ -158,13 +158,30 @@ jobs:
           $cred = New-Object System.Management.Automation.PSCredential("$env:COMPUTERNAME\$stdUser", $secPass)
           $stdoutLog = Join-Path $workDir 'windows-standard-user-stdout.log'
           $stderrLog = Join-Path $workDir 'windows-standard-user-stderr.log'
-          $proc = Start-Process -FilePath 'cmd.exe' `
-            -ArgumentList "/c `"$wrapperCmd`"" `
-            -Credential $cred `
-            -WorkingDirectory $workDir `
-            -RedirectStandardOutput $stdoutLog `
-            -RedirectStandardError $stderrLog `
-            -Wait -PassThru
+
+          # GitHub windows-2022 enables Developer Mode by default, which grants unprivileged
+          # SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE. Disable it to match standard customer
+          # Windows 10/11 machines where bare fs.symlink throws EPERM for non-admin accounts.
+          $devModePath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
+          $prevDevMode = $null
+          if (Test-Path $devModePath) {
+            $prevDevMode = (Get-ItemProperty -Path $devModePath -Name 'AllowDevelopmentWithoutDevLicense' -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense
+            Set-ItemProperty -Path $devModePath -Name 'AllowDevelopmentWithoutDevLicense' -Value 0 -Type DWord
+            Write-Host "Disabled Windows Developer Mode (was: $prevDevMode, now: 0)"
+          }
+          try {
+            $proc = Start-Process -FilePath 'cmd.exe' `
+              -ArgumentList "/c `"$wrapperCmd`"" `
+              -Credential $cred `
+              -WorkingDirectory $workDir `
+              -RedirectStandardOutput $stdoutLog `
+              -RedirectStandardError $stderrLog `
+              -Wait -PassThru
+          } finally {
+            if ($null -ne $prevDevMode -and (Test-Path $devModePath)) {
+              Set-ItemProperty -Path $devModePath -Name 'AllowDevelopmentWithoutDevLicense' -Value $prevDevMode -Type DWord
+            }
+          }
 
           foreach ($f in @($stdoutLog, $stderrLog, $reportPath)) {
             if (Test-Path $f) { Copy-Item -Force $f $resultsDir }
