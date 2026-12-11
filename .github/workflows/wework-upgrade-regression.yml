@@ -116,6 +116,17 @@ jobs:
           path: ${{ runner.temp }}/upgrade-target
       - name: Verify hashes and extract the prebuilt pair
         run: node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
+      - name: Prepare isolated macOS Keychain for ad-hoc signed upgrade pair
+        run: |
+          keychain_path="$RUNNER_TEMP/wework-e2e-safe-storage.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          safe_storage_secret="$(openssl rand -base64 32)"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security list-keychains -d user -s "$keychain_path"
+          security default-keychain -d user -s "$keychain_path"
+          security add-generic-password -A -a "WeWork" -s "WeWork Safe Storage" -w "$safe_storage_secret" "$keychain_path"
       - name: Exercise real packaged upgrade-and-rollback group (app-rollback, app-rollback-recovery, app-upgrade-recovery)
         env:
           WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
