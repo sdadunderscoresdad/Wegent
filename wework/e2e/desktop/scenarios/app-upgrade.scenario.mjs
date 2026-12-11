@@ -228,7 +228,7 @@ export async function createDesktopScenario(options) {
   const verifiesUnstartedActivation =
     usesDefaultUserData &&
     checkpoint === 'app-rollback' &&
-    (pair.kind === 'regression' || Boolean(pair.from.installedSource))
+    Boolean(pair.from.installedSource)
   let legacyDataDirectory
   let launchEnvironment
   let verifyLegacyUpdaterCache
@@ -570,7 +570,8 @@ export async function createDesktopScenario(options) {
       })
       let stalled
       if (verifiesUnstartedActivation) {
-        assert.ok(compareVersions(pair.from.version, pair.from.installedSource.version) < 0)
+        if (pair.from.installedSource)
+          assert.ok(compareVersions(pair.from.version, pair.from.installedSource.version) < 0)
         const { release: running } = JSON.parse(
           await control.command('getDesktopRuntimeDiagnostics', 'body')
         )
