@@ -122,12 +122,14 @@ jobs:
           WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/upgrade-and-rollback
           WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
           WEWORK_E2E_PARALLEL_SCOPE: core
+          WEWORK_E2E_UNSIGNED_REGRESSION: "1"
         run: pnpm --filter wework e2e:desktop -- --parallel-segments upgrade-and-rollback
       - name: Exercise real failure, cleanup, retry, and rollback (app-update-retry)
         env:
           WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
           WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/app-update-retry
           WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
+          WEWORK_E2E_UNSIGNED_REGRESSION: "1"
         run: pnpm --filter wework e2e:desktop -- --segment app-update-retry
       - name: Retain bounded regression evidence
         if: always()

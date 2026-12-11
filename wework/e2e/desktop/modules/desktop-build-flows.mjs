@@ -596,6 +596,8 @@ async function cloneMacElectronApp(binaryPath, appIdentifier, codexBinary) {
       join(appBundlePath, 'Contents', 'Info.plist'),
     ])
     await runChecked('codesign', ['--force', '--deep', '--sign', '-', appBundlePath])
+  } else if (process.env.WEWORK_E2E_UNSIGNED_REGRESSION === '1') {
+    await runChecked('/usr/bin/codesign', ['--verify', '--deep', '--strict', appBundlePath])
   } else {
     // Complete native first-launch assessment before the inspector startup budget.
     const startedAt = Date.now()
