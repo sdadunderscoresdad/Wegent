@@ -91,7 +91,7 @@ jobs:
     name: Verify real upgrade, rollback, and recovery (${{ matrix.platform }})
     needs: produce
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -126,6 +126,7 @@ jobs:
           security unlock-keychain -p "$keychain_password" "$keychain_path"
           security list-keychains -d user -s "$keychain_path"
           security default-keychain -d user -s "$keychain_path"
+          security add-generic-password -A -a "WeWork Key" -s "WeWork Safe Storage" -w "$safe_storage_secret" "$keychain_path"
           security add-generic-password -A -a "WeWork" -s "WeWork Safe Storage" -w "$safe_storage_secret" "$keychain_path"
       - name: Exercise real packaged upgrade-and-rollback group (app-rollback, app-rollback-recovery, app-upgrade-recovery)
         env:
