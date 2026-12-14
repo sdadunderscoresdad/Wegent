@@ -117,7 +117,9 @@ ${
 import { ReleaseStore } from ${module('release-store.js')}
 const store = new ReleaseStore(${JSON.stringify(root)})
 const target = await store.read('source-preparation')
-await store.activate(target, ${JSON.stringify(snapshot)})
+const alignedTarget = { ...target, executable: ${JSON.stringify(running.hostExecutable)}, resources: ${JSON.stringify(resources)} }
+await store.save(alignedTarget)
+await store.activate(alignedTarget, ${JSON.stringify(snapshot)})
 `
     )
     await promisify(execFile)(preparationExecutable, [activateScript], execOptions)
