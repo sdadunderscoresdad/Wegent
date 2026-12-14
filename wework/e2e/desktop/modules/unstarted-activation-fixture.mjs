@@ -34,6 +34,7 @@ export async function seedUnstartedActivation({
   running,
   from,
   homePath,
+  deferActivation = false,
 }) {
   // A retained installation owns the pending transaction's preparation API.
   // The running legacy package may predate retainReleaseProfile entirely.
@@ -72,6 +73,15 @@ export async function seedUnstartedActivation({
     }
   )
   const script = join(resultDir, 'seed-unstarted-activation.mjs')
+  const env = { ...upgradeUserEnvironment(process.env, homePath), ELECTRON_RUN_AS_NODE: '1' }
+  const execOptions = { env, timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true }
+  const verifyActivation = async () => {
+    const activation = JSON.parse(await readFile(join(root, 'activation.json'), 'utf8'))
+    assert.equal(activation.from, source.id)
+    assert.equal(activation.to, 'source-preparation')
+    assert.equal((await readFile(join(root, 'trial'), 'utf8')).trim(), activation.token)
+    return activation
+  }
   await writeFile(
     script,
     `
@@ -87,18 +97,30 @@ await atomicReleaseWrite(join(store.root, 'active'), source.id)
 await atomicReleaseWrite(join(store.slot(source.id), 'prepared.json'), JSON.stringify({ components: ${JSON.stringify(components)} }))
 const snapshot = await snapshotReleaseData(${JSON.stringify(dataDirectory)}, store.root, ${JSON.stringify(executorHome)})
 await retainReleaseProfile(${JSON.stringify(dataDirectory)}, source.profileRoot)
-await store.activate(target, snapshot)
+${
+  deferActivation
+    ? `await atomicReleaseWrite(${JSON.stringify(join(resultDir, 'unstarted-activation-snapshot.txt'))}, snapshot)`
+    : 'await store.activate(target, snapshot)'
+}
 `
   )
-  await promisify(execFile)(preparationExecutable, [script], {
-    env: { ...upgradeUserEnvironment(process.env, homePath), ELECTRON_RUN_AS_NODE: '1' },
-    timeout: 30_000,
-    maxBuffer: 1024 * 1024,
-    windowsHide: true,
-  })
-  const activation = JSON.parse(await readFile(join(root, 'activation.json'), 'utf8'))
-  assert.equal(activation.from, source.id)
-  assert.equal(activation.to, 'source-preparation')
-  assert.equal((await readFile(join(root, 'trial'), 'utf8')).trim(), activation.token)
-  return activation
+  await promisify(execFile)(preparationExecutable, [script], execOptions)
+  if (!deferActivation) return verifyActivation()
+  return async () => {
+    const activateScript = join(resultDir, 'activate-unstarted-source.mjs')
+    const snapshot = (
+      await readFile(join(resultDir, 'unstarted-activation-snapshot.txt'), 'utf8')
+    ).trim()
+    await writeFile(
+      activateScript,
+      `
+import { ReleaseStore } from ${module('release-store.js')}
+const store = new ReleaseStore(${JSON.stringify(root)})
+const target = await store.read('source-preparation')
+await store.activate(target, ${JSON.stringify(snapshot)})
+`
+    )
+    await promisify(execFile)(preparationExecutable, [activateScript], execOptions)
+    return verifyActivation()
+  }
 }

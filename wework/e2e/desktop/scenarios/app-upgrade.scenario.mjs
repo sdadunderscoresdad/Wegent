@@ -575,10 +575,12 @@ export async function createDesktopScenario(options) {
         const { release: running } = JSON.parse(
           await control.command('getDesktopRuntimeDiagnostics', 'body')
         )
+        const deferActivation = !pair.from.installedSource
+        let activatePending
         await control.command('quitApp', 'body')
         await restartDesktopApp({
           afterStop: async () => {
-            stalled = await seedUnstartedActivation({
+            const seeded = await seedUnstartedActivation({
               dataDirectory: electronUserDataDirectory,
               executorHome,
               root,
@@ -586,9 +588,13 @@ export async function createDesktopScenario(options) {
               running,
               from: pair.from,
               homePath: options.homePath,
+              deferActivation,
             })
+            if (deferActivation) activatePending = seeded
+            else stalled = seeded
           },
         })
+        if (activatePending) stalled = await activatePending()
         assert.equal(await installedVersion(), pair.from.version)
         await control.command('waitFor', '[data-testid="new-chat-button"]', {
           timeoutMs: workbenchReadyTimeoutMs,
