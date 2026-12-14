@@ -228,7 +228,7 @@ export async function createDesktopScenario(options) {
   const verifiesUnstartedActivation =
     usesDefaultUserData &&
     checkpoint === 'app-rollback' &&
-    Boolean(pair.from.installedSource)
+    (pair.kind === 'regression' || Boolean(pair.from.installedSource))
   let legacyDataDirectory
   let launchEnvironment
   let verifyLegacyUpdaterCache
