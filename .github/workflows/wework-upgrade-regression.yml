@@ -23,20 +23,9 @@ on:
         default: "0.6.6"
         required: true
         type: string
-      prebuilt_run_id:
-        description: "Optional run ID supplying prebuilt source/target regression artifacts"
-        default: ""
-        required: false
-        type: string
-      only_app_rollback:
-        description: "Run only app-rollback checkpoint when true"
-        default: "false"
-        required: false
-        type: string
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -53,7 +42,6 @@ env:
 
 jobs:
   produce:
-    if: inputs.prebuilt_run_id == ''
     name: Build complete ${{ matrix.role }} (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -100,7 +88,6 @@ jobs:
           compression-level: 0
 
   verify:
-    if: always() && (needs.produce.result == 'success' || inputs.prebuilt_run_id != '')
     name: Verify real upgrade, rollback, and recovery (${{ matrix.platform }})
     needs: produce
     runs-on: ${{ matrix.runner }}
@@ -118,25 +105,15 @@ jobs:
       - name: Install locked test-driver dependencies without building an application
         run: pnpm --dir wework/electron install --frozen-lockfile --ignore-scripts
       - name: Download immutable source
-        if: inputs.prebuilt_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: upgrade-regression-${{ matrix.platform }}-${{ matrix.arch }}-source
           path: ${{ runner.temp }}/upgrade-source
       - name: Download immutable target
-        if: inputs.prebuilt_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: upgrade-regression-${{ matrix.platform }}-${{ matrix.arch }}-target
           path: ${{ runner.temp }}/upgrade-target
-      - name: Download prebuilt immutable source and target
-        if: inputs.prebuilt_run_id != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREBUILT_RUN_ID: ${{ inputs.prebuilt_run_id }}
-        run: |
-          gh run download "$PREBUILT_RUN_ID" -n "upgrade-regression-${{ matrix.platform }}-${{ matrix.arch }}-source" -D "$RUNNER_TEMP/upgrade-source"
-          gh run download "$PREBUILT_RUN_ID" -n "upgrade-regression-${{ matrix.platform }}-${{ matrix.arch }}-target" -D "$RUNNER_TEMP/upgrade-target"
       - name: Verify hashes and extract the prebuilt pair
         run: node wework/scripts/prepare-upgrade-regression.mjs pair "$RUNNER_TEMP/upgrade-source" "$RUNNER_TEMP/upgrade-target" "$RUNNER_TEMP/upgrade-pair"
       - name: Prepare isolated macOS Keychain for ad-hoc signed upgrade pair
@@ -151,17 +128,7 @@ jobs:
           security default-keychain -d user -s "$keychain_path"
           security add-generic-password -A -a "WeWork Key" -s "WeWork Safe Storage" -w "$safe_storage_secret" "$keychain_path"
           security add-generic-password -A -a "WeWork" -s "WeWork Safe Storage" -w "$safe_storage_secret" "$keychain_path"
-      - name: Exercise real packaged app-rollback
-        if: inputs.only_app_rollback == 'true'
-        env:
-          WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
-          WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/app-rollback
-          WEWORK_E2E_PARALLEL_CHECKPOINTS: "1"
-          WEWORK_E2E_PARALLEL_SCOPE: core
-          WEWORK_E2E_UNSIGNED_REGRESSION: "1"
-        run: pnpm --filter wework e2e:desktop -- --segment app-rollback
       - name: Exercise real packaged upgrade-and-rollback group (app-rollback, app-rollback-recovery, app-upgrade-recovery)
-        if: inputs.only_app_rollback != 'true'
         env:
           WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
           WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/upgrade-and-rollback
@@ -170,7 +137,6 @@ jobs:
           WEWORK_E2E_UNSIGNED_REGRESSION: "1"
         run: pnpm --filter wework e2e:desktop -- --parallel-segments upgrade-and-rollback
       - name: Exercise real failure, cleanup, retry, and rollback (app-update-retry)
-        if: inputs.only_app_rollback != 'true'
         env:
           WEWORK_E2E_UPGRADE_PAIR: ${{ runner.temp }}/upgrade-pair/pair.json
           WEWORK_E2E_RESULT_ROOT: ${{ runner.temp }}/upgrade-results/app-update-retry
