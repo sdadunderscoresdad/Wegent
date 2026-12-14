@@ -599,6 +599,10 @@ export async function createDesktopScenario(options) {
         await control.command('waitFor', '[data-testid="new-chat-button"]', {
           timeoutMs: workbenchReadyTimeoutMs,
         })
+        if (deferActivation) {
+          await goalContinuity.verifyResumed('unstarted-source-restart')
+          await goalContinuity.arm()
+        }
         assert.equal((await readFile(join(root, 'active'), 'utf8')).trim(), stalled.to)
         await assert.rejects(readFile(join(root, 'attempted')), { code: 'ENOENT' })
         console.log(
