@@ -72,6 +72,27 @@ export async function relocateLinks(directory, moves) {
   }
 }
 
+async function moveDirectoryInto(source, target) {
+  try {
+    await rename(source, target)
+    return
+  } catch (error) {
+    if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(error?.code)) throw error
+  }
+  await mkdir(target, { recursive: true })
+  for (const entry of await readdir(source, { withFileTypes: true })) {
+    const from = join(source, entry.name)
+    const to = join(target, entry.name)
+    if (entry.isDirectory() && !entry.isSymbolicLink()) {
+      await moveDirectoryInto(from, to)
+    } else {
+      await rm(to, { recursive: true, force: true })
+      await rename(from, to)
+    }
+  }
+  await rm(source, { recursive: true, force: true })
+}
+
 /** Install the source CLI's prepared state in the normal thin-installation layout. */
 export async function installPreparedSource(slot, dataDirectory) {
   const preparedProfile = join(slot, 'profile')
@@ -86,7 +107,7 @@ export async function installPreparedSource(slot, dataDirectory) {
     [sourceComponents, components],
     [preparedProfile, profile],
   ]
-  await rename(sourceComponents, components)
+  await moveDirectoryInto(sourceComponents, components)
   for (const [name, dependency] of Object.entries(manifest.dependencies)) {
     if (typeof dependency === 'string' && dependency.startsWith('file:'))
       manifest.dependencies[name] = `file:${relocatePath(dependency.slice(5), moves)}`
