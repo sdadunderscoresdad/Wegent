@@ -1,0 +1,154 @@
+name: Wework 5581 Overwrite Upgrade Verification
+
+on:
+  push:
+    branches:
+      - chore/verify-pr-5581-overwrite-upgrade
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify overwrite upgrade and rollback (${{ matrix.platform }}/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos
+            arch: arm64
+            cargo_target: aarch64-apple-darwin
+            codex_target: aarch64-apple-darwin
+            source_pattern: WeWork_0.7.1_macos_arm64.dmg
+          - runner: windows-2022
+            platform: windows
+            arch: x64
+            cargo_target: x86_64-pc-windows-msvc
+            codex_target: x86_64-pc-windows-msvc
+            source_pattern: WeWork_0.7.1_windows_x64-setup.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-node-workspace
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          manifest-path: executor/Cargo.toml
+          targets: ${{ matrix.cargo_target }}
+
+      - name: Install Electron dependencies
+        shell: bash
+        run: pnpm --dir wework/electron install --frozen-lockfile
+
+      - name: Download immutable schema-2 source installer (wework-v0.7.1)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/installers/source"
+          gh release download wework-v0.7.1 \
+            --repo wecode-ai/Wegent \
+            --dir "$RUNNER_TEMP/installers/source" \
+            --pattern "${{ matrix.source_pattern }}"
+          ls -lh "$RUNNER_TEMP/installers/source"
+
+      - name: Build target installer from PR 5581
+        shell: bash
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.cargo_target }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          VITE_WEGENT_BACKEND_URL: https://your.wegent-backend.address
+          VITE_WEWORK_RELEASE_CHANNEL: stable
+          VITE_WEWORK_RUNTIME_MODE: local-first
+          WEWORK_CODEX_TARGET: ${{ matrix.codex_target }}
+          WEWORK_DWS_TARGET: ${{ matrix.cargo_target }}
+          WEWORK_ELECTRON_DEPENDENCIES_READY: "true"
+          WEWORK_EXECUTOR_PROFILE: debug
+          WEWORK_ONLINE_UPDATE_INCLUDE_COMPONENTS: "true"
+          WEWORK_RELEASE_ARCH: ${{ matrix.arch }}
+          WEWORK_RELEASE_PLATFORM: ${{ matrix.platform }}
+          WEWORK_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          pnpm --filter wework build:release
+          ls -lh wework/electron/release-installer
+
+      - name: Install source v0.7.1 and run overwrite upgrade + failure + rollback E2E (macOS)
+        if: matrix.platform == 'macos'
+        timeout-minutes: 18
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DMG="$RUNNER_TEMP/installers/source/WeWork_0.7.1_macos_arm64.dmg"
+          TARGET_DMG="$(find wework/electron/release-installer -maxdepth 1 -name 'WeWork_*_macos_arm64.dmg' | head -n 1)"
+          test -f "$TARGET_DMG"
+          INSTALL_DIR="$RUNNER_TEMP/installed-app"
+          MOUNT_DIR="$RUNNER_TEMP/source-dmg-mount"
+          mkdir -p "$INSTALL_DIR" "$MOUNT_DIR"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT_DIR" "$SOURCE_DMG"
+          ditto "$MOUNT_DIR/WeWork.app" "$INSTALL_DIR/WeWork.app"
+          hdiutil detach "$MOUNT_DIR" -force || true
+          xattr -cr "$INSTALL_DIR/WeWork.app" || true
+
+          export WEWORK_OVERWRITE_SOURCE_INSTALLER="$SOURCE_DMG"
+          export WEWORK_OVERWRITE_TARGET_INSTALLER="$(pwd)/$TARGET_DMG"
+          export WEWORK_OVERWRITE_INSTALL_DIR="$INSTALL_DIR"
+          export WEWORK_E2E_APP_BIN="$INSTALL_DIR/WeWork.app/Contents/MacOS/WeWork"
+          export WEWORK_E2E_EXECUTOR_BIN="$INSTALL_DIR/WeWork.app/Contents/Resources/bin/wegent-executor"
+          export WEWORK_E2E_RESULT_ROOT="$RUNNER_TEMP/overwrite-results"
+          export WEWORK_E2E_PARALLEL_CHECKPOINTS="1"
+
+          pnpm --filter wework e2e:desktop -- --segment overwrite-sqlite-upgrade
+
+      - name: Install source v0.7.1 and run overwrite upgrade + failure + rollback E2E (Windows)
+        if: matrix.platform == 'windows'
+        timeout-minutes: 18
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $SourceExe = Join-Path $env:RUNNER_TEMP 'installers\source\WeWork_0.7.1_windows_x64-setup.exe'
+          $TargetExe = (Get-ChildItem 'wework\electron\release-installer\WeWork_*_windows_x64-setup.exe' | Select-Object -First 1).FullName
+          if (-not $TargetExe) { throw 'Target Windows installer not found' }
+
+          $proc = Start-Process -FilePath $SourceExe -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Source installer exited with $($proc.ExitCode)" }
+
+          $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\wework'
+          $AppBin = Join-Path $InstallDir 'WeWork.exe'
+          if (-not (Test-Path $AppBin)) {
+            $Found = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Programs') -Recurse -Filter 'WeWork.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $Found) { throw "Installed WeWork.exe not found under $env:LOCALAPPDATA\Programs" }
+            $AppBin = $Found.FullName
+            $InstallDir = Split-Path -Parent $AppBin
+          }
+          $ExecutorBin = Join-Path $InstallDir 'resources\bin\wegent-executor.exe'
+          if (-not (Test-Path $ExecutorBin)) { throw "Bundled executor not found at $ExecutorBin" }
+
+          $env:WEWORK_OVERWRITE_SOURCE_INSTALLER = $SourceExe
+          $env:WEWORK_OVERWRITE_TARGET_INSTALLER = $TargetExe
+          $env:WEWORK_OVERWRITE_INSTALL_DIR = $InstallDir
+          $env:WEWORK_E2E_APP_BIN = $AppBin
+          $env:WEWORK_E2E_EXECUTOR_BIN = $ExecutorBin
+          $env:WEWORK_E2E_RESULT_ROOT = Join-Path $env:RUNNER_TEMP 'overwrite-results'
+          $env:WEWORK_E2E_PARALLEL_CHECKPOINTS = '1'
+
+          pnpm --filter wework e2e:desktop -- --segment overwrite-sqlite-upgrade
+
+      - name: Upload overwrite upgrade verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wework-5581-overwrite-evidence-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/overwrite-results/**/overwrite-upgrade-verification-result.json
+            ${{ runner.temp }}/overwrite-results/**/*.log
+            ${{ runner.temp }}/overwrite-results/**/failure*.txt
+            ${{ runner.temp }}/overwrite-results/**/failure*.json
+            ${{ runner.temp }}/overwrite-results/**/ui-snapshot.json
+          if-no-files-found: ignore
+          retention-days: 7

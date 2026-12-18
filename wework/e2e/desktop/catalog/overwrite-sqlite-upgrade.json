@@ -1,0 +1,6 @@
+{
+  "resourceBudget": "local",
+  "order": 159500,
+  "scenario": "./scenarios/overwrite-sqlite-upgrade.scenario.mjs",
+  "scenarioOnly": true
+}
